@@ -9,7 +9,7 @@ import JSZip from 'jszip';
 process.env.EXAMAI_TEST_MODE = '1';
 
 const { default: app } = await import('../src/index.js');
-const { db } = await import('../src/db/database.js');
+const { db, initDatabase } = await import('../src/db/database.js');
 const { extractTextFromFile } = await import('../src/services/extraction/index.js');
 const { env } = await import('../src/config/env.js');
 
@@ -32,7 +32,7 @@ test.before(async () => {
 
 test.after(async () => {
   if (testUserId) {
-    db.prepare('DELETE FROM users WHERE id = ?').run(testUserId);
+    await db.run('DELETE FROM users WHERE id = ?', [testUserId]);
   }
   await new Promise((resolve) => server.close(resolve));
 });
@@ -42,6 +42,7 @@ test('GET /api/health returns ok', async () => {
   assert.equal(res.status, 200);
   const data = await res.json();
   assert.equal(data.status, 'ok');
+  assert.ok(data.database);
 });
 
 test('Protected routes reject unauthenticated requests', async () => {
@@ -194,17 +195,18 @@ test('Quiz attempt grading and persistence work end-to-end', async () => {
     },
   ];
 
-  db.prepare(
+  await db.run(
     `INSERT INTO quizzes (id, user_id, document_id, title, difficulty, questions_json, created_at)
-     VALUES (?, ?, ?, ?, ?, ?, ?)`
-  ).run(
-    quizId,
-    testUserId,
-    uploadedDocId,
-    'DBMS Quiz',
-    'medium',
-    JSON.stringify(questions),
-    new Date().toISOString()
+     VALUES (?, ?, ?, ?, ?, ?, ?)`,
+    [
+      quizId,
+      testUserId,
+      uploadedDocId,
+      'DBMS Quiz',
+      'medium',
+      JSON.stringify(questions),
+      new Date().toISOString(),
+    ]
   );
 
   const attemptRes = await fetch(`${baseUrl}/api/quizzes/${quizId}/attempt`, {
@@ -286,10 +288,11 @@ test('Syllabus Intelligence topic progress tracking and deletion', async () => {
     },
   ];
   const now = new Date().toISOString();
-  db.prepare(
+  await db.run(
     `INSERT INTO syllabi (id, user_id, title, subject_name, raw_text, units_json, coverage_summary_json, created_at, updated_at)
-     VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`
-  ).run(sylId, testUserId, 'DBMS Syllabus', 'DBMS', 'Unit 1...', JSON.stringify(units), '{}', now, now);
+     VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+    [sylId, testUserId, 'DBMS Syllabus', 'DBMS', 'Unit 1...', JSON.stringify(units), '{}', now, now]
+  );
 
   const listRes = await fetch(`${baseUrl}/api/syllabus`, {
     headers: { Authorization: `Bearer ${authToken}` },
@@ -331,24 +334,25 @@ test('Answer Evaluator input validation and persistence', async () => {
   assert.equal(badRes.status, 400);
 
   const evalId = crypto.randomUUID();
-  db.prepare(
+  await db.run(
     `INSERT INTO answer_evaluations
      (id, user_id, document_id, question, max_marks, submission_type, extracted_answer, estimated_marks,
       rubric_json, missing_keywords_json, missing_concepts_json, improvements_json, feedback_summary, created_at)
-     VALUES (?, ?, NULL, ?, ?, 'typed', ?, ?, ?, ?, ?, ?, ?, ?)`
-  ).run(
-    evalId,
-    testUserId,
-    'Explain BCNF',
-    5,
-    'BCNF removes transitive dependencies.',
-    3,
-    JSON.stringify([{ criterion: 'Definition', maxMarks: 2, awardedMarks: 2, comment: 'Good' }]),
-    JSON.stringify(['superkey']),
-    JSON.stringify(['Determinant condition X -> Y']),
-    JSON.stringify(['State that X must be a superkey.']),
-    'Good start, missing superkey rule.',
-    new Date().toISOString()
+     VALUES (?, ?, NULL, ?, ?, 'typed', ?, ?, ?, ?, ?, ?, ?, ?)`,
+    [
+      evalId,
+      testUserId,
+      'Explain BCNF',
+      5,
+      'BCNF removes transitive dependencies.',
+      3,
+      JSON.stringify([{ criterion: 'Definition', maxMarks: 2, awardedMarks: 2, comment: 'Good' }]),
+      JSON.stringify(['superkey']),
+      JSON.stringify(['Determinant condition X -> Y']),
+      JSON.stringify(['State that X must be a superkey.']),
+      'Good start, missing superkey rule.',
+      new Date().toISOString(),
+    ]
   );
 
   const getRes = await fetch(`${baseUrl}/api/evaluator`, {
@@ -381,15 +385,18 @@ test('Smart Revision Planner validation, task completion, and cleanup', async ()
   const schId = crypto.randomUUID();
   const taskId = crypto.randomUUID();
   const now = new Date().toISOString();
-  db.prepare(
-    `INSERT INTO exam_schedules (id, user_id, syllabus_id, subject_name, exam_date, hours_per_day, created_at)
-     VALUES (?, ?, NULL, ?, ?, ?, ?)`
-  ).run(schId, testUserId, 'DBMS', '2027-01-15', 3, now);
-
-  db.prepare(
-    `INSERT INTO revision_tasks (id, user_id, schedule_id, plan_date, unit_title, topic_title, priority, reason, estimated_minutes, completed, created_at)
-     VALUES (?, ?, ?, ?, ?, ?, 'high', 'Incomplete topic', 45, 0, ?)`
-  ).run(taskId, testUserId, schId, '2027-01-10', 'Unit 1', 'BCNF', now);
+  await db.batch([
+    {
+      sql: `INSERT INTO exam_schedules (id, user_id, syllabus_id, subject_name, exam_date, hours_per_day, created_at)
+            VALUES (?, ?, NULL, ?, ?, ?, ?)`,
+      args: [schId, testUserId, 'DBMS', '2027-01-15', 3, now],
+    },
+    {
+      sql: `INSERT INTO revision_tasks (id, user_id, schedule_id, plan_date, unit_title, topic_title, priority, reason, estimated_minutes, completed, created_at)
+            VALUES (?, ?, ?, ?, ?, ?, 'high', 'Incomplete topic', 45, 0, ?)`,
+      args: [taskId, testUserId, schId, '2027-01-10', 'Unit 1', 'BCNF', now],
+    },
+  ]);
 
   const toggleRes = await fetch(`${baseUrl}/api/planner/tasks/${taskId}`, {
     method: 'PATCH',
@@ -432,23 +439,25 @@ test('Voice endpoints validation and quiz-complete score persistence', async () 
   const tmpDocId = crypto.randomUUID();
   const tmpQuizId = crypto.randomUUID();
   const now = new Date().toISOString();
-  db.prepare(
+  await db.run(
     `INSERT INTO documents (id, user_id, original_name, stored_name, file_path, file_type, mime_type, file_size, status, word_count, created_at)
-     VALUES (?, ?, 'voice.pdf', 'voice.pdf', '/tmp/voice.pdf', 'pdf', 'application/pdf', 50, 'processed', 10, ?)`
-  ).run(tmpDocId, testUserId, now);
+     VALUES (?, ?, 'voice.pdf', 'voice.pdf', '/tmp/voice.pdf', 'pdf', 'application/pdf', 50, 'processed', 10, ?)`,
+    [tmpDocId, testUserId, now]
+  );
 
-  db.prepare(
+  await db.run(
     `INSERT INTO quizzes (id, user_id, document_id, title, difficulty, questions_json, created_at)
-     VALUES (?, ?, ?, 'Voice Test Quiz', 'easy', ?, ?)`
-  ).run(
-    tmpQuizId,
-    testUserId,
-    tmpDocId,
-    JSON.stringify([
-      { question: 'Q1?', options: ['A', 'B', 'C', 'D'], correctIndex: 0, explanation: 'Exp 1' },
-      { question: 'Q2?', options: ['A', 'B', 'C', 'D'], correctIndex: 1, explanation: 'Exp 2' },
-    ]),
-    now
+     VALUES (?, ?, ?, 'Voice Test Quiz', 'easy', ?, ?)`,
+    [
+      tmpQuizId,
+      testUserId,
+      tmpDocId,
+      JSON.stringify([
+        { question: 'Q1?', options: ['A', 'B', 'C', 'D'], correctIndex: 0, explanation: 'Exp 1' },
+        { question: 'Q2?', options: ['A', 'B', 'C', 'D'], correctIndex: 1, explanation: 'Exp 2' },
+      ]),
+      now,
+    ]
   );
 
   const completeRes = await fetch(`${baseUrl}/api/voice/quiz-complete`, {
@@ -481,16 +490,17 @@ test('Voice endpoints validation and quiz-complete score persistence', async () 
   });
   assert.equal(noSpeakRes.status, 400);
 
-  db.prepare('DELETE FROM documents WHERE id = ?').run(tmpDocId);
+  await db.run('DELETE FROM documents WHERE id = ?', [tmpDocId]);
 });
 
 test('ExamAI 2.0: document subject association, 13-mark schema, timed Arena weak topics, and Command Centre telemetry', async () => {
   const docId = crypto.randomUUID();
   const now = new Date().toISOString();
-  db.prepare(
+  await db.run(
     `INSERT INTO documents (id, user_id, original_name, stored_name, file_path, file_type, mime_type, file_size, status, word_count, created_at)
-     VALUES (?, ?, 'os-unit2.pdf', 'os.pdf', '/tmp/os.pdf', 'pdf', 'application/pdf', 120, 'processed', 50, ?)`
-  ).run(docId, testUserId, now);
+     VALUES (?, ?, 'os-unit2.pdf', 'os.pdf', '/tmp/os.pdf', 'pdf', 'application/pdf', 120, 'processed', 50, ?)`,
+    [docId, testUserId, now]
+  );
 
   const patchRes = await fetch(`${baseUrl}/api/documents/${docId}`, {
     method: 'PATCH',
@@ -506,39 +516,41 @@ test('ExamAI 2.0: document subject association, 13-mark schema, timed Arena weak
 
   // Verify 13-mark CHECK constraint migration
   const ansId = crypto.randomUUID();
-  db.prepare(
+  await db.run(
     `INSERT INTO exam_answers (id, user_id, document_id, marks, question, content, created_at)
-     VALUES (?, ?, ?, 13, 'Explain Deadlock Prevention', '### Deadlock Prevention', ?)`
-  ).run(ansId, testUserId, docId, now);
+     VALUES (?, ?, ?, 13, 'Explain Deadlock Prevention', '### Deadlock Prevention', ?)`,
+    [ansId, testUserId, docId, now]
+  );
 
   // Verify timed mock exam attempt with weak-topic detection
   const quizId = crypto.randomUUID();
-  db.prepare(
+  await db.run(
     `INSERT INTO quizzes (id, user_id, document_id, title, difficulty, test_mode, time_limit_minutes, questions_json, created_at)
-     VALUES (?, ?, ?, 'OS Mock Exam', 'medium', 'mock_exam', 20, ?, ?)`
-  ).run(
-    quizId,
-    testUserId,
-    docId,
-    JSON.stringify([
-      {
-        type: 'mcq',
-        topic: 'Deadlocks',
-        question: 'Which condition is NOT a Coffman condition?',
-        options: ['Mutual Exclusion', 'Hold and Wait', 'Preemption', 'Circular Wait'],
-        correctIndex: 2,
-        explanation: 'No Preemption is the Coffman condition.',
-      },
-      {
-        type: 'mcq',
-        topic: 'CPU Scheduling',
-        question: 'Which scheduling algorithm gives minimum average waiting time?',
-        options: ['FCFS', 'SJF', 'RR', 'Priority'],
-        correctIndex: 1,
-        explanation: 'SJF is provably optimal for average waiting time.',
-      },
-    ]),
-    now
+     VALUES (?, ?, ?, 'OS Mock Exam', 'medium', 'mock_exam', 20, ?, ?)`,
+    [
+      quizId,
+      testUserId,
+      docId,
+      JSON.stringify([
+        {
+          type: 'mcq',
+          topic: 'Deadlocks',
+          question: 'Which condition is NOT a Coffman condition?',
+          options: ['Mutual Exclusion', 'Hold and Wait', 'Preemption', 'Circular Wait'],
+          correctIndex: 2,
+          explanation: 'No Preemption is the Coffman condition.',
+        },
+        {
+          type: 'mcq',
+          topic: 'CPU Scheduling',
+          question: 'Which scheduling algorithm gives minimum average waiting time?',
+          options: ['FCFS', 'SJF', 'RR', 'Priority'],
+          correctIndex: 1,
+          explanation: 'SJF is provably optimal for average waiting time.',
+        },
+      ]),
+      now,
+    ]
   );
 
   const attRes = await fetch(`${baseUrl}/api/quizzes/${quizId}/attempt`, {
@@ -563,5 +575,32 @@ test('ExamAI 2.0: document subject association, 13-mark schema, timed Arena weak
   assert.ok(dash.stats.examReadiness !== null);
   assert.ok(Array.isArray(dash.recommendations));
 
-  db.prepare('DELETE FROM documents WHERE id = ?').run(docId);
+  await db.run('DELETE FROM documents WHERE id = ?', [docId]);
+});
+
+test('Repeated initDatabase() is idempotent and preserves all 14 tables', async () => {
+  await initDatabase();
+  await initDatabase();
+  const tables = await db.all(
+    "SELECT name FROM sqlite_master WHERE type = 'table' AND name NOT LIKE 'sqlite_%'"
+  );
+  const tableNames = new Set(tables.map((t) => t.name));
+  for (const expected of [
+    'users',
+    'documents',
+    'extracted_texts',
+    'conversations',
+    'messages',
+    'summaries',
+    'exam_answers',
+    'generated_questions',
+    'quizzes',
+    'quiz_attempts',
+    'syllabi',
+    'answer_evaluations',
+    'exam_schedules',
+    'revision_tasks',
+  ]) {
+    assert.ok(tableNames.has(expected), `Missing table: ${expected}`);
+  }
 });

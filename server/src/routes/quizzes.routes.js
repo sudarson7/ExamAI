@@ -75,56 +75,59 @@ function parseQuizPayload(rawText) {
   };
 }
 
-router.get('/', (req, res) => {
-  const quizRows = db
-    .prepare(
-      `SELECT q.*, d.original_name AS document_name
-       FROM quizzes q
-       LEFT JOIN documents d ON d.id = q.document_id
-       WHERE q.user_id = ?
-       ORDER BY q.created_at DESC`
-    )
-    .all(req.user.id);
+router.get('/', async (req, res, next) => {
+  try {
+    const [quizRows, attemptRows] = await Promise.all([
+      db.all(
+        `SELECT q.*, d.original_name AS document_name
+         FROM quizzes q
+         LEFT JOIN documents d ON d.id = q.document_id
+         WHERE q.user_id = ?
+         ORDER BY q.created_at DESC`,
+        [req.user.id]
+      ),
+      db.all(
+        `SELECT qa.*, q.title AS quiz_title, q.test_mode
+         FROM quiz_attempts qa
+         LEFT JOIN quizzes q ON q.id = qa.quiz_id
+         WHERE qa.user_id = ?
+         ORDER BY qa.created_at DESC`,
+        [req.user.id]
+      ),
+    ]);
 
-  const quizzes = quizRows.map((row) => ({
-    id: row.id,
-    document_id: row.document_id,
-    document_name: row.document_name,
-    title: row.title,
-    difficulty: row.difficulty,
-    test_mode: row.test_mode || 'mcq',
-    time_limit_minutes: row.time_limit_minutes || 0,
-    unit_focus: row.unit_focus || '',
-    questions: JSON.parse(row.questions_json),
-    created_at: row.created_at,
-  }));
+    const quizzes = quizRows.map((row) => ({
+      id: row.id,
+      document_id: row.document_id,
+      document_name: row.document_name,
+      title: row.title,
+      difficulty: row.difficulty,
+      test_mode: row.test_mode || 'mcq',
+      time_limit_minutes: row.time_limit_minutes || 0,
+      unit_focus: row.unit_focus || '',
+      questions: JSON.parse(row.questions_json),
+      created_at: row.created_at,
+    }));
 
-  const attemptRows = db
-    .prepare(
-      `SELECT qa.*, q.title AS quiz_title, q.test_mode
-       FROM quiz_attempts qa
-       LEFT JOIN quizzes q ON q.id = qa.quiz_id
-       WHERE qa.user_id = ?
-       ORDER BY qa.created_at DESC`
-    )
-    .all(req.user.id);
+    const attempts = attemptRows.map((a) => ({
+      id: a.id,
+      quiz_id: a.quiz_id,
+      quiz_title: a.quiz_title,
+      test_mode: a.test_mode || 'mcq',
+      score: a.score,
+      total_questions: a.total_questions,
+      percentage: a.percentage,
+      duration_seconds: a.duration_seconds || 0,
+      weak_topics: JSON.parse(a.weak_topics_json || '[]'),
+      recommendations: JSON.parse(a.recommendations_json || '[]'),
+      results: JSON.parse(a.results_json),
+      created_at: a.created_at,
+    }));
 
-  const attempts = attemptRows.map((a) => ({
-    id: a.id,
-    quiz_id: a.quiz_id,
-    quiz_title: a.quiz_title,
-    test_mode: a.test_mode || 'mcq',
-    score: a.score,
-    total_questions: a.total_questions,
-    percentage: a.percentage,
-    duration_seconds: a.duration_seconds || 0,
-    weak_topics: JSON.parse(a.weak_topics_json || '[]'),
-    recommendations: JSON.parse(a.recommendations_json || '[]'),
-    results: JSON.parse(a.results_json),
-    created_at: a.created_at,
-  }));
-
-  res.json({ quizzes, attempts });
+    res.json({ quizzes, attempts });
+  } catch (err) {
+    next(err);
+  }
 });
 
 router.post('/generate', async (req, res, next) => {
@@ -149,7 +152,7 @@ router.post('/generate', async (req, res, next) => {
     const diff = ['easy', 'medium', 'hard'].includes(difficulty) ? difficulty : 'medium';
     const timerMins = Math.min(Math.max(Number(timeLimitMinutes) || 0, 0), 180);
 
-    const docs = getDocumentTextsForUser(req.user.id, [documentId]);
+    const docs = await getDocumentTextsForUser(req.user.id, [documentId]);
     if (docs.length === 0) {
       return res.status(404).json({ error: 'Processed study document not found.' });
     }
@@ -163,20 +166,21 @@ router.post('/generate', async (req, res, next) => {
     const createdAt = new Date().toISOString();
     const quizTitle = `${parsed.title} (${doc.original_name})`;
 
-    db.prepare(
+    await db.run(
       `INSERT INTO quizzes (id, user_id, document_id, title, difficulty, test_mode, time_limit_minutes, unit_focus, questions_json, created_at)
-       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
-    ).run(
-      id,
-      req.user.id,
-      doc.id,
-      quizTitle,
-      diff,
-      cleanMode,
-      timerMins,
-      String(unitFocus || '').trim(),
-      JSON.stringify(parsed.questions),
-      createdAt
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+      [
+        id,
+        req.user.id,
+        doc.id,
+        quizTitle,
+        diff,
+        cleanMode,
+        timerMins,
+        String(unitFocus || '').trim(),
+        JSON.stringify(parsed.questions),
+        createdAt,
+      ]
     );
 
     res.status(201).json({
@@ -201,9 +205,10 @@ router.post('/generate', async (req, res, next) => {
 router.post('/:id/attempt', async (req, res, next) => {
   try {
     const { answers, durationSeconds = 0 } = req.body || {};
-    const quizRow = db
-      .prepare('SELECT * FROM quizzes WHERE id = ? AND user_id = ?')
-      .get(req.params.id, req.user.id);
+    const quizRow = await db.get(
+      'SELECT * FROM quizzes WHERE id = ? AND user_id = ?',
+      [req.params.id, req.user.id]
+    );
 
     if (!quizRow) {
       return res.status(404).json({ error: 'Quiz not found.' });
@@ -231,7 +236,7 @@ router.post('/:id/attempt', async (req, res, next) => {
     if (shortItems.length > 0) {
       const nonEmpty = shortItems.filter((s) => s.studentAnswer.length > 0);
       if (nonEmpty.length > 0) {
-        const docs = getDocumentTextsForUser(req.user.id, [quizRow.document_id]);
+        const docs = await getDocumentTextsForUser(req.user.id, [quizRow.document_id]);
         const prompt = buildArenaShortAnswerEvalPrompt(nonEmpty, docs[0] || null);
         const rawEval = await generateAI({ user: req.user, prompt });
         const parsedEval = parseJsonResponse(rawEval, 'Failed to grade short answers.');
@@ -297,23 +302,24 @@ router.post('/:id/attempt', async (req, res, next) => {
     const attemptId = crypto.randomUUID();
     const createdAt = new Date().toISOString();
 
-    db.prepare(
+    await db.run(
       `INSERT INTO quiz_attempts
        (id, user_id, quiz_id, answers_json, results_json, score, total_questions, percentage, duration_seconds, weak_topics_json, recommendations_json, created_at)
-       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
-    ).run(
-      attemptId,
-      req.user.id,
-      quizRow.id,
-      JSON.stringify(userAnswers),
-      JSON.stringify(results),
-      score,
-      totalPossible,
-      percentage,
-      Math.max(0, Number(durationSeconds) || 0),
-      JSON.stringify(weakTopics),
-      JSON.stringify(recommendations),
-      createdAt
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+      [
+        attemptId,
+        req.user.id,
+        quizRow.id,
+        JSON.stringify(userAnswers),
+        JSON.stringify(results),
+        score,
+        totalPossible,
+        percentage,
+        Math.max(0, Number(durationSeconds) || 0),
+        JSON.stringify(weakTopics),
+        JSON.stringify(recommendations),
+        createdAt,
+      ]
     );
 
     res.status(201).json({
@@ -338,14 +344,19 @@ router.post('/:id/attempt', async (req, res, next) => {
   }
 });
 
-router.delete('/:id', (req, res) => {
-  const result = db
-    .prepare('DELETE FROM quizzes WHERE id = ? AND user_id = ?')
-    .run(req.params.id, req.user.id);
-  if (result.changes === 0) {
-    return res.status(404).json({ error: 'Test not found.' });
+router.delete('/:id', async (req, res, next) => {
+  try {
+    const result = await db.run(
+      'DELETE FROM quizzes WHERE id = ? AND user_id = ?',
+      [req.params.id, req.user.id]
+    );
+    if (result.changes === 0) {
+      return res.status(404).json({ error: 'Test not found.' });
+    }
+    res.json({ deleted: true });
+  } catch (err) {
+    next(err);
   }
-  res.json({ deleted: true });
 });
 
 export default router;

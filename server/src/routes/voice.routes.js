@@ -172,53 +172,59 @@ Return ONLY valid JSON:
 /**
  * Persist a completed Voice Quiz session attempt to quiz_attempts so scores appear in Study History & Dashboard.
  */
-router.post('/quiz-complete', (req, res) => {
-  const { quizId, results = [] } = req.body || {};
-  if (!quizId || !Array.isArray(results) || results.length === 0) {
-    return res.status(400).json({ error: 'quizId and results array are required.' });
+router.post('/quiz-complete', async (req, res, next) => {
+  try {
+    const { quizId, results = [] } = req.body || {};
+    if (!quizId || !Array.isArray(results) || results.length === 0) {
+      return res.status(400).json({ error: 'quizId and results array are required.' });
+    }
+
+    const quizRow = await db.get(
+      'SELECT * FROM quizzes WHERE id = ? AND user_id = ?',
+      [quizId, req.user.id]
+    );
+    if (!quizRow) {
+      return res.status(404).json({ error: 'Quiz not found.' });
+    }
+
+    const questions = JSON.parse(quizRow.questions_json);
+    const totalQuestions = questions.length;
+    const score = results.filter((r) => Boolean(r.isCorrect)).length;
+    const percentage = Math.round((score / totalQuestions) * 100);
+    const attemptId = crypto.randomUUID();
+    const createdAt = new Date().toISOString();
+
+    await db.run(
+      `INSERT INTO quiz_attempts
+       (id, user_id, quiz_id, answers_json, results_json, score, total_questions, percentage, created_at)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+      [
+        attemptId,
+        req.user.id,
+        quizRow.id,
+        JSON.stringify(results.map((r) => r.spokenAnswer || '')),
+        JSON.stringify(results),
+        score,
+        totalQuestions,
+        percentage,
+        createdAt,
+      ]
+    );
+
+    res.status(201).json({
+      attempt: {
+        id: attemptId,
+        quiz_id: quizRow.id,
+        quiz_title: quizRow.title,
+        score,
+        total_questions: totalQuestions,
+        percentage,
+        created_at: createdAt,
+      },
+    });
+  } catch (err) {
+    next(err);
   }
-
-  const quizRow = db
-    .prepare('SELECT * FROM quizzes WHERE id = ? AND user_id = ?')
-    .get(quizId, req.user.id);
-  if (!quizRow) {
-    return res.status(404).json({ error: 'Quiz not found.' });
-  }
-
-  const questions = JSON.parse(quizRow.questions_json);
-  const totalQuestions = questions.length;
-  const score = results.filter((r) => Boolean(r.isCorrect)).length;
-  const percentage = Math.round((score / totalQuestions) * 100);
-  const attemptId = crypto.randomUUID();
-  const createdAt = new Date().toISOString();
-
-  db.prepare(
-    `INSERT INTO quiz_attempts
-     (id, user_id, quiz_id, answers_json, results_json, score, total_questions, percentage, created_at)
-     VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`
-  ).run(
-    attemptId,
-    req.user.id,
-    quizRow.id,
-    JSON.stringify(results.map((r) => r.spokenAnswer || '')),
-    JSON.stringify(results),
-    score,
-    totalQuestions,
-    percentage,
-    createdAt
-  );
-
-  res.status(201).json({
-    attempt: {
-      id: attemptId,
-      quiz_id: quizRow.id,
-      quiz_title: quizRow.title,
-      score,
-      total_questions: totalQuestions,
-      percentage,
-      created_at: createdAt,
-    },
-  });
 });
 
 const TTS_VOICES = {

@@ -1,4 +1,9 @@
-const API_BASE = '/api';
+const rawApiOrigin = (import.meta.env.VITE_API_URL || '').trim().replace(/\/+$/, '');
+export const API_BASE = rawApiOrigin
+  ? rawApiOrigin.endsWith('/api')
+    ? rawApiOrigin
+    : `${rawApiOrigin}/api`
+  : '/api';
 
 function getHeaders(extra = {}) {
   const token = localStorage.getItem('examai_token');

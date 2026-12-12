@@ -20,17 +20,20 @@ const VALID_TYPES = new Set([
   'bullets',
 ]);
 
-router.get('/', (req, res) => {
-  const summaries = db
-    .prepare(
+router.get('/', async (req, res, next) => {
+  try {
+    const summaries = await db.all(
       `SELECT s.*, d.original_name AS document_name
        FROM summaries s
        LEFT JOIN documents d ON d.id = s.document_id
        WHERE s.user_id = ?
-       ORDER BY s.created_at DESC`
-    )
-    .all(req.user.id);
-  res.json({ summaries });
+       ORDER BY s.created_at DESC`,
+      [req.user.id]
+    );
+    res.json({ summaries });
+  } catch (err) {
+    next(err);
+  }
 });
 
 router.post('/generate', async (req, res, next) => {
@@ -43,7 +46,7 @@ router.post('/generate', async (req, res, next) => {
       return res.status(400).json({ error: 'Invalid summary type.' });
     }
 
-    const docs = getDocumentTextsForUser(req.user.id, [documentId]);
+    const docs = await getDocumentTextsForUser(req.user.id, [documentId]);
     if (docs.length === 0) {
       return res.status(404).json({ error: 'Processed study document not found.' });
     }
@@ -54,19 +57,19 @@ router.post('/generate', async (req, res, next) => {
 
     const id = crypto.randomUUID();
     const createdAt = new Date().toISOString();
-    db.prepare(
+    await db.run(
       `INSERT INTO summaries (id, user_id, document_id, summary_type, custom_focus, content, created_at)
-       VALUES (?, ?, ?, ?, ?, ?, ?)`
-    ).run(id, req.user.id, doc.id, summaryType, String(customFocus), content, createdAt);
+       VALUES (?, ?, ?, ?, ?, ?, ?)`,
+      [id, req.user.id, doc.id, summaryType, String(customFocus), content, createdAt]
+    );
 
-    const summary = db
-      .prepare(
-        `SELECT s.*, d.original_name AS document_name
-         FROM summaries s
-         LEFT JOIN documents d ON d.id = s.document_id
-         WHERE s.id = ?`
-      )
-      .get(id);
+    const summary = await db.get(
+      `SELECT s.*, d.original_name AS document_name
+       FROM summaries s
+       LEFT JOIN documents d ON d.id = s.document_id
+       WHERE s.id = ?`,
+      [id]
+    );
 
     res.status(201).json({ summary });
   } catch (err) {
@@ -74,14 +77,19 @@ router.post('/generate', async (req, res, next) => {
   }
 });
 
-router.delete('/:id', (req, res) => {
-  const result = db
-    .prepare('DELETE FROM summaries WHERE id = ? AND user_id = ?')
-    .run(req.params.id, req.user.id);
-  if (result.changes === 0) {
-    return res.status(404).json({ error: 'Summary not found.' });
+router.delete('/:id', async (req, res, next) => {
+  try {
+    const result = await db.run(
+      'DELETE FROM summaries WHERE id = ? AND user_id = ?',
+      [req.params.id, req.user.id]
+    );
+    if (result.changes === 0) {
+      return res.status(404).json({ error: 'Summary not found.' });
+    }
+    res.json({ deleted: true });
+  } catch (err) {
+    next(err);
   }
-  res.json({ deleted: true });
 });
 
 export default router;

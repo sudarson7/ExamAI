@@ -4,7 +4,7 @@ import helmet from 'helmet';
 import fs from 'node:fs';
 import path from 'node:path';
 import { env } from './config/env.js';
-import { initDatabase } from './db/database.js';
+import { db, initDatabase } from './db/database.js';
 import { errorHandler } from './middleware/errorHandler.js';
 
 import authRoutes from './routes/auth.routes.js';
@@ -22,7 +22,11 @@ import evaluatorRoutes from './routes/evaluator.routes.js';
 import plannerRoutes from './routes/planner.routes.js';
 import voiceRoutes from './routes/voice.routes.js';
 
-initDatabase();
+if (env.isProduction && process.env.EXAMAI_TEST_MODE !== '1' && !env.hasCustomJwtSecret) {
+  throw new Error('JWT_SECRET must be set to a strong secret in production.');
+}
+
+await initDatabase();
 
 const app = express();
 
@@ -33,18 +37,34 @@ app.use(
 );
 app.use(
   cors({
-    origin: env.nodeEnv === 'development' ? env.clientUrl : true,
+    origin(origin, callback) {
+      if (!origin) return callback(null, true);
+      const cleanOrigin = origin.replace(/\/$/, '');
+      if (env.clientUrls.includes('*') || env.clientUrls.includes(cleanOrigin)) {
+        return callback(null, true);
+      }
+      if (!env.isProduction && cleanOrigin.startsWith('http://localhost:')) {
+        return callback(null, true);
+      }
+      return callback(new Error(`CORS origin "${origin}" is not allowed.`));
+    },
     credentials: true,
   })
 );
 app.use(express.json({ limit: '2mb' }));
 
-app.get('/api/health', (req, res) => {
-  res.json({
-    status: 'ok',
-    service: 'ExamAI API',
-    timestamp: new Date().toISOString(),
-  });
+app.get('/api/health', async (req, res, next) => {
+  try {
+    await db.get('SELECT 1 AS ok');
+    res.json({
+      status: 'ok',
+      service: 'ExamAI API',
+      database: db.mode,
+      timestamp: new Date().toISOString(),
+    });
+  } catch (err) {
+    next(err);
+  }
 });
 
 app.use('/api/auth', authRoutes);
@@ -75,7 +95,7 @@ app.use(errorHandler);
 
 if (process.env.EXAMAI_TEST_MODE !== '1') {
   app.listen(env.port, () => {
-    console.log(`ExamAI server listening on http://localhost:${env.port}`);
+    console.log(`ExamAI server listening on http://localhost:${env.port} (${db.mode})`);
   });
 }
 

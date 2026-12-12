@@ -21,7 +21,7 @@ router.post('/register', async (req, res, next) => {
     }
 
     const normalizedEmail = email.trim().toLowerCase();
-    const existing = db.prepare('SELECT id FROM users WHERE email = ?').get(normalizedEmail);
+    const existing = await db.get('SELECT id FROM users WHERE email = ?', [normalizedEmail]);
     if (existing) {
       return res.status(409).json({ error: 'An account with this email already exists.' });
     }
@@ -30,16 +30,16 @@ router.post('/register', async (req, res, next) => {
     const passwordHash = await bcrypt.hash(password, 10);
     const createdAt = new Date().toISOString();
 
-    db.prepare(
+    await db.run(
       `INSERT INTO users (id, name, email, password_hash, department, created_at)
-       VALUES (?, ?, ?, ?, ?, ?)`
-    ).run(id, name.trim(), normalizedEmail, passwordHash, String(department).trim(), createdAt);
+       VALUES (?, ?, ?, ?, ?, ?)`,
+      [id, name.trim(), normalizedEmail, passwordHash, String(department).trim(), createdAt]
+    );
 
-    const user = db
-      .prepare(
-        'SELECT id, name, email, department, ai_provider, ai_model, created_at FROM users WHERE id = ?'
-      )
-      .get(id);
+    const user = await db.get(
+      'SELECT id, name, email, department, ai_provider, ai_model, created_at FROM users WHERE id = ?',
+      [id]
+    );
 
     const token = signToken(user);
     res.status(201).json({ token, user });
@@ -56,7 +56,7 @@ router.post('/login', async (req, res, next) => {
     }
 
     const normalizedEmail = String(email).trim().toLowerCase();
-    const record = db.prepare('SELECT * FROM users WHERE email = ?').get(normalizedEmail);
+    const record = await db.get('SELECT * FROM users WHERE email = ?', [normalizedEmail]);
     if (!record) {
       return res.status(401).json({ error: 'Invalid email or password.' });
     }

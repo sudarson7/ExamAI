@@ -1,4 +1,5 @@
 import { getLanguageConfig } from './languages';
+import { API_BASE } from '../api';
 
 /**
  * Strip Markdown syntax so speech output reads natural prose smoothly.
@@ -173,7 +174,7 @@ class BilingualTTSService {
 
   async fetchNeuralAudioBlob(chunkText, language, signal) {
     const token = localStorage.getItem('examai_token');
-    const res = await fetch('/api/voice/speak', {
+    const res = await fetch(`${API_BASE}/voice/speak`, {
       method: 'POST',
       headers: {
         'Content-Type': 'application/json',

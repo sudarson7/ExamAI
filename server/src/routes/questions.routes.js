@@ -8,17 +8,20 @@ import { buildImportantQuestionsPrompt } from '../services/ai/prompts.js';
 const router = Router();
 router.use(requireAuth);
 
-router.get('/', (req, res) => {
-  const questionSets = db
-    .prepare(
+router.get('/', async (req, res, next) => {
+  try {
+    const questionSets = await db.all(
       `SELECT gq.*, d.original_name AS document_name
        FROM generated_questions gq
        LEFT JOIN documents d ON d.id = gq.document_id
        WHERE gq.user_id = ?
-       ORDER BY gq.created_at DESC`
-    )
-    .all(req.user.id);
-  res.json({ questionSets });
+       ORDER BY gq.created_at DESC`,
+      [req.user.id]
+    );
+    res.json({ questionSets });
+  } catch (err) {
+    next(err);
+  }
 });
 
 router.post('/generate', async (req, res, next) => {
@@ -28,7 +31,7 @@ router.post('/generate', async (req, res, next) => {
       return res.status(400).json({ error: 'documentId is required.' });
     }
 
-    const docs = getDocumentTextsForUser(req.user.id, [documentId]);
+    const docs = await getDocumentTextsForUser(req.user.id, [documentId]);
     if (docs.length === 0) {
       return res.status(404).json({ error: 'Processed study document not found.' });
     }
@@ -39,19 +42,19 @@ router.post('/generate', async (req, res, next) => {
 
     const id = crypto.randomUUID();
     const createdAt = new Date().toISOString();
-    db.prepare(
+    await db.run(
       `INSERT INTO generated_questions (id, user_id, document_id, content, created_at)
-       VALUES (?, ?, ?, ?, ?)`
-    ).run(id, req.user.id, doc.id, content, createdAt);
+       VALUES (?, ?, ?, ?, ?)`,
+      [id, req.user.id, doc.id, content, createdAt]
+    );
 
-    const questionSet = db
-      .prepare(
-        `SELECT gq.*, d.original_name AS document_name
-         FROM generated_questions gq
-         LEFT JOIN documents d ON d.id = gq.document_id
-         WHERE gq.id = ?`
-      )
-      .get(id);
+    const questionSet = await db.get(
+      `SELECT gq.*, d.original_name AS document_name
+       FROM generated_questions gq
+       LEFT JOIN documents d ON d.id = gq.document_id
+       WHERE gq.id = ?`,
+      [id]
+    );
 
     res.status(201).json({ questionSet });
   } catch (err) {
@@ -59,14 +62,19 @@ router.post('/generate', async (req, res, next) => {
   }
 });
 
-router.delete('/:id', (req, res) => {
-  const result = db
-    .prepare('DELETE FROM generated_questions WHERE id = ? AND user_id = ?')
-    .run(req.params.id, req.user.id);
-  if (result.changes === 0) {
-    return res.status(404).json({ error: 'Question set not found.' });
+router.delete('/:id', async (req, res, next) => {
+  try {
+    const result = await db.run(
+      'DELETE FROM generated_questions WHERE id = ? AND user_id = ?',
+      [req.params.id, req.user.id]
+    );
+    if (result.changes === 0) {
+      return res.status(404).json({ error: 'Question set not found.' });
+    }
+    res.json({ deleted: true });
+  } catch (err) {
+    next(err);
   }
-  res.json({ deleted: true });
 });
 
 export default router;

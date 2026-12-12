@@ -33,17 +33,20 @@ function hydrateEvaluation(row) {
   };
 }
 
-router.get('/', (req, res) => {
-  const rows = db
-    .prepare(
+router.get('/', async (req, res, next) => {
+  try {
+    const rows = await db.all(
       `SELECT ae.*, d.original_name AS document_name
        FROM answer_evaluations ae
        LEFT JOIN documents d ON d.id = ae.document_id
        WHERE ae.user_id = ?
-       ORDER BY ae.created_at DESC`
-    )
-    .all(req.user.id);
-  res.json({ evaluations: rows.map(hydrateEvaluation) });
+       ORDER BY ae.created_at DESC`,
+      [req.user.id]
+    );
+    res.json({ evaluations: rows.map(hydrateEvaluation) });
+  } catch (err) {
+    next(err);
+  }
 });
 
 router.post('/evaluate', uploadSingle, async (req, res, next) => {
@@ -82,7 +85,7 @@ router.post('/evaluate', uploadSingle, async (req, res, next) => {
 
     let sourceDoc = null;
     if (documentId) {
-      const docs = getDocumentTextsForUser(req.user.id, [documentId]);
+      const docs = await getDocumentTextsForUser(req.user.id, [documentId]);
       if (docs.length === 0) {
         return res.status(404).json({ error: 'Selected reference document not found.' });
       }
@@ -113,37 +116,37 @@ router.post('/evaluate', uploadSingle, async (req, res, next) => {
     const id = crypto.randomUUID();
     const createdAt = new Date().toISOString();
 
-    db.prepare(
+    await db.run(
       `INSERT INTO answer_evaluations
        (id, user_id, document_id, question, max_marks, submission_type, extracted_answer, estimated_marks,
         rubric_json, missing_keywords_json, missing_concepts_json, improvements_json, model_answer, feedback_summary, created_at)
-       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
-    ).run(
-      id,
-      req.user.id,
-      sourceDoc ? sourceDoc.id : null,
-      question,
-      maxMarks,
-      submissionType,
-      studentAnswer,
-      estimatedMarks,
-      JSON.stringify(rubric),
-      JSON.stringify(missingKeywords),
-      JSON.stringify(missingConcepts),
-      JSON.stringify(improvements),
-      modelAnswer,
-      feedbackSummary,
-      createdAt
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+      [
+        id,
+        req.user.id,
+        sourceDoc ? sourceDoc.id : null,
+        question,
+        maxMarks,
+        submissionType,
+        studentAnswer,
+        estimatedMarks,
+        JSON.stringify(rubric),
+        JSON.stringify(missingKeywords),
+        JSON.stringify(missingConcepts),
+        JSON.stringify(improvements),
+        modelAnswer,
+        feedbackSummary,
+        createdAt,
+      ]
     );
 
-    const row = db
-      .prepare(
-        `SELECT ae.*, d.original_name AS document_name
-         FROM answer_evaluations ae
-         LEFT JOIN documents d ON d.id = ae.document_id
-         WHERE ae.id = ?`
-      )
-      .get(id);
+    const row = await db.get(
+      `SELECT ae.*, d.original_name AS document_name
+       FROM answer_evaluations ae
+       LEFT JOIN documents d ON d.id = ae.document_id
+       WHERE ae.id = ?`,
+      [id]
+    );
 
     res.status(201).json({ evaluation: hydrateEvaluation(row) });
   } catch (err) {
@@ -155,14 +158,19 @@ router.post('/evaluate', uploadSingle, async (req, res, next) => {
   }
 });
 
-router.delete('/:id', (req, res) => {
-  const result = db
-    .prepare('DELETE FROM answer_evaluations WHERE id = ? AND user_id = ?')
-    .run(req.params.id, req.user.id);
-  if (result.changes === 0) {
-    return res.status(404).json({ error: 'Evaluation not found.' });
+router.delete('/:id', async (req, res, next) => {
+  try {
+    const result = await db.run(
+      'DELETE FROM answer_evaluations WHERE id = ? AND user_id = ?',
+      [req.params.id, req.user.id]
+    );
+    if (result.changes === 0) {
+      return res.status(404).json({ error: 'Evaluation not found.' });
+    }
+    res.json({ deleted: true });
+  } catch (err) {
+    next(err);
   }
-  res.json({ deleted: true });
 });
 
 export default router;

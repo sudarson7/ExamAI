@@ -22,17 +22,20 @@ function hydrateAnswer(row) {
   };
 }
 
-router.get('/', (req, res) => {
-  const rows = db
-    .prepare(
+router.get('/', async (req, res, next) => {
+  try {
+    const rows = await db.all(
       `SELECT ea.*, d.original_name AS document_name
        FROM exam_answers ea
        LEFT JOIN documents d ON d.id = ea.document_id
        WHERE ea.user_id = ?
-       ORDER BY ea.created_at DESC`
-    )
-    .all(req.user.id);
-  res.json({ answers: rows.map(hydrateAnswer) });
+       ORDER BY ea.created_at DESC`,
+      [req.user.id]
+    );
+    res.json({ answers: rows.map(hydrateAnswer) });
+  } catch (err) {
+    next(err);
+  }
 });
 
 router.post('/generate', async (req, res, next) => {
@@ -49,7 +52,7 @@ router.post('/generate', async (req, res, next) => {
       return res.status(400).json({ error: 'Marks must be 2, 5, 13, or 16.' });
     }
 
-    const docs = getDocumentTextsForUser(req.user.id, [documentId]);
+    const docs = await getDocumentTextsForUser(req.user.id, [documentId]);
     if (docs.length === 0) {
       return res.status(404).json({ error: 'Processed study document not found.' });
     }
@@ -114,29 +117,29 @@ router.post('/generate', async (req, res, next) => {
 
     const id = crypto.randomUUID();
     const createdAt = new Date().toISOString();
-    db.prepare(
+    await db.run(
       `INSERT INTO exam_answers (id, user_id, document_id, marks, question, content, sources_json, missing_info, created_at)
-       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`
-    ).run(
-      id,
-      req.user.id,
-      doc.id,
-      markNum,
-      question.trim(),
-      content,
-      JSON.stringify(citations),
-      missingInfo,
-      createdAt
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+      [
+        id,
+        req.user.id,
+        doc.id,
+        markNum,
+        question.trim(),
+        content,
+        JSON.stringify(citations),
+        missingInfo,
+        createdAt,
+      ]
     );
 
-    const row = db
-      .prepare(
-        `SELECT ea.*, d.original_name AS document_name
-         FROM exam_answers ea
-         LEFT JOIN documents d ON d.id = ea.document_id
-         WHERE ea.id = ?`
-      )
-      .get(id);
+    const row = await db.get(
+      `SELECT ea.*, d.original_name AS document_name
+       FROM exam_answers ea
+       LEFT JOIN documents d ON d.id = ea.document_id
+       WHERE ea.id = ?`,
+      [id]
+    );
 
     res.status(201).json({ answer: hydrateAnswer(row) });
   } catch (err) {
@@ -144,14 +147,19 @@ router.post('/generate', async (req, res, next) => {
   }
 });
 
-router.delete('/:id', (req, res) => {
-  const result = db
-    .prepare('DELETE FROM exam_answers WHERE id = ? AND user_id = ?')
-    .run(req.params.id, req.user.id);
-  if (result.changes === 0) {
-    return res.status(404).json({ error: 'Exam answer not found.' });
+router.delete('/:id', async (req, res, next) => {
+  try {
+    const result = await db.run(
+      'DELETE FROM exam_answers WHERE id = ? AND user_id = ?',
+      [req.params.id, req.user.id]
+    );
+    if (result.changes === 0) {
+      return res.status(404).json({ error: 'Exam answer not found.' });
+    }
+    res.json({ deleted: true });
+  } catch (err) {
+    next(err);
   }
-  res.json({ deleted: true });
 });
 
 export default router;

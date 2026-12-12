@@ -66,7 +66,7 @@ function hydrateSyllabus(row) {
 }
 
 async function runCoverageComparison(user, units) {
-  const docs = getAllProcessedDocsForUser(user.id);
+  const docs = await getAllProcessedDocsForUser(user.id);
   if (docs.length === 0) {
     return units.map((u) => ({
       ...u,
@@ -105,11 +105,16 @@ async function runCoverageComparison(user, units) {
   }));
 }
 
-router.get('/', (req, res) => {
-  const rows = db
-    .prepare('SELECT * FROM syllabi WHERE user_id = ? ORDER BY updated_at DESC')
-    .all(req.user.id);
-  res.json({ syllabi: rows.map(hydrateSyllabus) });
+router.get('/', async (req, res, next) => {
+  try {
+    const rows = await db.all(
+      'SELECT * FROM syllabi WHERE user_id = ? ORDER BY updated_at DESC',
+      [req.user.id]
+    );
+    res.json({ syllabi: rows.map(hydrateSyllabus) });
+  } catch (err) {
+    next(err);
+  }
 });
 
 router.post('/', uploadSingle, async (req, res, next) => {
@@ -167,22 +172,23 @@ router.post('/', uploadSingle, async (req, res, next) => {
     const id = crypto.randomUUID();
     const now = new Date().toISOString();
 
-    db.prepare(
+    await db.run(
       `INSERT INTO syllabi (id, user_id, title, subject_name, document_id, raw_text, units_json, coverage_summary_json, created_at, updated_at)
-       VALUES (?, ?, ?, ?, NULL, ?, ?, ?, ?, ?)`
-    ).run(
-      id,
-      req.user.id,
-      finalTitle,
-      subjectName,
-      rawText,
-      JSON.stringify(units),
-      JSON.stringify(computeSyllabusStats(units)),
-      now,
-      now
+       VALUES (?, ?, ?, ?, NULL, ?, ?, ?, ?, ?)`,
+      [
+        id,
+        req.user.id,
+        finalTitle,
+        subjectName,
+        rawText,
+        JSON.stringify(units),
+        JSON.stringify(computeSyllabusStats(units)),
+        now,
+        now,
+      ]
     );
 
-    const row = db.prepare('SELECT * FROM syllabi WHERE id = ?').get(id);
+    const row = await db.get('SELECT * FROM syllabi WHERE id = ?', [id]);
     res.status(201).json({ syllabus: hydrateSyllabus(row) });
   } catch (err) {
     next(err);
@@ -195,9 +201,10 @@ router.post('/', uploadSingle, async (req, res, next) => {
 
 router.post('/:id/analyze', async (req, res, next) => {
   try {
-    const row = db
-      .prepare('SELECT * FROM syllabi WHERE id = ? AND user_id = ?')
-      .get(req.params.id, req.user.id);
+    const row = await db.get(
+      'SELECT * FROM syllabi WHERE id = ? AND user_id = ?',
+      [req.params.id, req.user.id]
+    );
     if (!row) {
       return res.status(404).json({ error: 'Syllabus not found.' });
     }
@@ -206,65 +213,77 @@ router.post('/:id/analyze', async (req, res, next) => {
     const updatedUnits = await runCoverageComparison(req.user, currentUnits);
     const now = new Date().toISOString();
 
-    db.prepare(
-      `UPDATE syllabi SET units_json = ?, coverage_summary_json = ?, updated_at = ? WHERE id = ?`
-    ).run(
-      JSON.stringify(updatedUnits),
-      JSON.stringify(computeSyllabusStats(updatedUnits)),
-      now,
-      row.id
+    await db.run(
+      `UPDATE syllabi SET units_json = ?, coverage_summary_json = ?, updated_at = ? WHERE id = ?`,
+      [
+        JSON.stringify(updatedUnits),
+        JSON.stringify(computeSyllabusStats(updatedUnits)),
+        now,
+        row.id,
+      ]
     );
 
-    const updated = db.prepare('SELECT * FROM syllabi WHERE id = ?').get(row.id);
+    const updated = await db.get('SELECT * FROM syllabi WHERE id = ?', [row.id]);
     res.json({ syllabus: hydrateSyllabus(updated) });
   } catch (err) {
     next(err);
   }
 });
 
-router.patch('/:id/topics/:topicId', (req, res) => {
-  const row = db
-    .prepare('SELECT * FROM syllabi WHERE id = ? AND user_id = ?')
-    .get(req.params.id, req.user.id);
-  if (!row) {
-    return res.status(404).json({ error: 'Syllabus not found.' });
-  }
+router.patch('/:id/topics/:topicId', async (req, res, next) => {
+  try {
+    const row = await db.get(
+      'SELECT * FROM syllabi WHERE id = ? AND user_id = ?',
+      [req.params.id, req.user.id]
+    );
+    if (!row) {
+      return res.status(404).json({ error: 'Syllabus not found.' });
+    }
 
-  const units = JSON.parse(row.units_json || '[]');
-  let found = false;
-  const completedOverride =
-    typeof req.body?.completed === 'boolean' ? req.body.completed : null;
+    const units = JSON.parse(row.units_json || '[]');
+    let found = false;
+    const completedOverride =
+      typeof req.body?.completed === 'boolean' ? req.body.completed : null;
 
-  for (const unit of units) {
-    for (const topic of unit.topics || []) {
-      if (topic.id === req.params.topicId) {
-        topic.completed = completedOverride !== null ? completedOverride : !topic.completed;
-        found = true;
+    for (const unit of units) {
+      for (const topic of unit.topics || []) {
+        if (topic.id === req.params.topicId) {
+          topic.completed = completedOverride !== null ? completedOverride : !topic.completed;
+          found = true;
+        }
       }
     }
+
+    if (!found) {
+      return res.status(404).json({ error: 'Topic not found in syllabus.' });
+    }
+
+    const now = new Date().toISOString();
+    await db.run(
+      `UPDATE syllabi SET units_json = ?, coverage_summary_json = ?, updated_at = ? WHERE id = ?`,
+      [JSON.stringify(units), JSON.stringify(computeSyllabusStats(units)), now, row.id]
+    );
+
+    const updated = await db.get('SELECT * FROM syllabi WHERE id = ?', [row.id]);
+    res.json({ syllabus: hydrateSyllabus(updated) });
+  } catch (err) {
+    next(err);
   }
-
-  if (!found) {
-    return res.status(404).json({ error: 'Topic not found in syllabus.' });
-  }
-
-  const now = new Date().toISOString();
-  db.prepare(
-    `UPDATE syllabi SET units_json = ?, coverage_summary_json = ?, updated_at = ? WHERE id = ?`
-  ).run(JSON.stringify(units), JSON.stringify(computeSyllabusStats(units)), now, row.id);
-
-  const updated = db.prepare('SELECT * FROM syllabi WHERE id = ?').get(row.id);
-  res.json({ syllabus: hydrateSyllabus(updated) });
 });
 
-router.delete('/:id', (req, res) => {
-  const result = db
-    .prepare('DELETE FROM syllabi WHERE id = ? AND user_id = ?')
-    .run(req.params.id, req.user.id);
-  if (result.changes === 0) {
-    return res.status(404).json({ error: 'Syllabus not found.' });
+router.delete('/:id', async (req, res, next) => {
+  try {
+    const result = await db.run(
+      'DELETE FROM syllabi WHERE id = ? AND user_id = ?',
+      [req.params.id, req.user.id]
+    );
+    if (result.changes === 0) {
+      return res.status(404).json({ error: 'Syllabus not found.' });
+    }
+    res.json({ deleted: true });
+  } catch (err) {
+    next(err);
   }
-  res.json({ deleted: true });
 });
 
 export default router;

@@ -9,13 +9,12 @@ import { buildRevisionPlanPrompt } from '../services/ai/prompts.js';
 const router = Router();
 router.use(requireAuth);
 
-function hydrateSchedule(row) {
-  const tasks = db
-    .prepare(
-      'SELECT * FROM revision_tasks WHERE schedule_id = ? ORDER BY plan_date ASC, priority DESC'
-    )
-    .all(row.id)
-    .map((t) => ({ ...t, completed: Boolean(t.completed) }));
+async function hydrateSchedule(row) {
+  const rawTasks = await db.all(
+    'SELECT * FROM revision_tasks WHERE schedule_id = ? ORDER BY plan_date ASC, priority DESC',
+    [row.id]
+  );
+  const tasks = rawTasks.map((t) => ({ ...t, completed: Boolean(t.completed) }));
 
   const total = tasks.length;
   const done = tasks.filter((t) => t.completed).length;
@@ -31,12 +30,17 @@ function hydrateSchedule(row) {
   };
 }
 
-router.get('/', (req, res) => {
-  const schedules = db
-    .prepare('SELECT * FROM exam_schedules WHERE user_id = ? ORDER BY exam_date ASC')
-    .all(req.user.id)
-    .map(hydrateSchedule);
-  res.json({ schedules });
+router.get('/', async (req, res, next) => {
+  try {
+    const rows = await db.all(
+      'SELECT * FROM exam_schedules WHERE user_id = ? ORDER BY exam_date ASC',
+      [req.user.id]
+    );
+    const schedules = await Promise.all(rows.map(hydrateSchedule));
+    res.json({ schedules });
+  } catch (err) {
+    next(err);
+  }
 });
 
 router.post('/generate', async (req, res, next) => {
@@ -69,9 +73,10 @@ router.post('/generate', async (req, res, next) => {
     // Gather real study intelligence from syllabus, quiz performance, answer evaluations, and uploaded docs
     const incompleteTopics = [];
     if (syllabusId) {
-      const syl = db
-        .prepare('SELECT * FROM syllabi WHERE id = ? AND user_id = ?')
-        .get(syllabusId, req.user.id);
+      const syl = await db.get(
+        'SELECT * FROM syllabi WHERE id = ? AND user_id = ?',
+        [syllabusId, req.user.id]
+      );
       if (syl) {
         const units = JSON.parse(syl.units_json || '[]');
         for (const u of units) {
@@ -88,12 +93,12 @@ router.post('/generate', async (req, res, next) => {
       }
     }
 
-    const weakEvaluations = db
-      .prepare(
-        `SELECT question, estimated_marks, max_marks, missing_concepts_json
-         FROM answer_evaluations WHERE user_id = ? ORDER BY created_at DESC LIMIT 6`
-      )
-      .all(req.user.id)
+    const evalRows = await db.all(
+      `SELECT question, estimated_marks, max_marks, missing_concepts_json
+       FROM answer_evaluations WHERE user_id = ? ORDER BY created_at DESC LIMIT 6`,
+      [req.user.id]
+    );
+    const weakEvaluations = evalRows
       .filter((e) => e.max_marks > 0 && e.estimated_marks / e.max_marks < 0.7)
       .map((e) => ({
         question: e.question,
@@ -101,16 +106,17 @@ router.post('/generate', async (req, res, next) => {
         missingConcepts: JSON.parse(e.missing_concepts_json || '[]'),
       }));
 
-    const lowQuizzes = db
-      .prepare(
-        `SELECT q.title, qa.percentage FROM quiz_attempts qa
-         JOIN quizzes q ON q.id = qa.quiz_id
-         WHERE qa.user_id = ? AND qa.percentage < 75
-         ORDER BY qa.created_at DESC LIMIT 5`
-      )
-      .all(req.user.id);
+    const lowQuizzes = await db.all(
+      `SELECT q.title, qa.percentage FROM quiz_attempts qa
+       JOIN quizzes q ON q.id = qa.quiz_id
+       WHERE qa.user_id = ? AND qa.percentage < 75
+       ORDER BY qa.created_at DESC LIMIT 5`,
+      [req.user.id]
+    );
 
-    const processedDocs = getAllProcessedDocsForUser(req.user.id).map((d) => d.original_name);
+    const processedDocs = (await getAllProcessedDocsForUser(req.user.id)).map(
+      (d) => d.original_name
+    );
 
     const topicsContext = {
       incompleteSyllabusTopics: incompleteTopics,
@@ -138,84 +144,97 @@ router.post('/generate', async (req, res, next) => {
     const scheduleId = crypto.randomUUID();
     const now = new Date().toISOString();
 
-    db.prepare(
-      `INSERT INTO exam_schedules (id, user_id, syllabus_id, subject_name, exam_date, hours_per_day, created_at)
-       VALUES (?, ?, ?, ?, ?, ?, ?)`
-    ).run(scheduleId, req.user.id, syllabusId, subjectName, examDate, hoursPerDay, now);
+    const statements = [
+      {
+        sql: `INSERT INTO exam_schedules (id, user_id, syllabus_id, subject_name, exam_date, hours_per_day, created_at)
+              VALUES (?, ?, ?, ?, ?, ?, ?)`,
+        args: [scheduleId, req.user.id, syllabusId, subjectName, examDate, hoursPerDay, now],
+      },
+      ...parsed.tasks.map((task, idx) => {
+        const priority = ['high', 'medium', 'low'].includes(task.priority)
+          ? task.priority
+          : 'medium';
+        const minutes = Math.min(Math.max(Number(task.estimatedMinutes) || 45, 15), 240);
+        const missionCode = String(
+          task.missionCode || `MISSION ${String(idx + 1).padStart(2, '0')}`
+        ).trim();
+        return {
+          sql: `INSERT INTO revision_tasks
+                (id, user_id, schedule_id, plan_date, mission_code, unit_title, topic_title, priority, reason, estimated_minutes, completed, created_at)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, ?)`,
+          args: [
+            crypto.randomUUID(),
+            req.user.id,
+            scheduleId,
+            String(task.planDate || todayIso).slice(0, 10),
+            missionCode,
+            String(task.unitTitle || '').trim(),
+            String(task.topicTitle || 'Study Topic').trim(),
+            priority,
+            String(task.reason || 'Exam preparation').trim(),
+            minutes,
+            now,
+          ],
+        };
+      }),
+    ];
 
-    const insertTask = db.prepare(
-      `INSERT INTO revision_tasks
-       (id, user_id, schedule_id, plan_date, mission_code, unit_title, topic_title, priority, reason, estimated_minutes, completed, created_at)
-       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, ?)`
-    );
+    await db.batch(statements);
 
-    parsed.tasks.forEach((task, idx) => {
-      const priority = ['high', 'medium', 'low'].includes(task.priority)
-        ? task.priority
-        : 'medium';
-      const minutes = Math.min(Math.max(Number(task.estimatedMinutes) || 45, 15), 240);
-      const missionCode = String(
-        task.missionCode || `MISSION ${String(idx + 1).padStart(2, '0')}`
-      ).trim();
-      insertTask.run(
-        crypto.randomUUID(),
-        req.user.id,
-        scheduleId,
-        String(task.planDate || todayIso).slice(0, 10),
-        missionCode,
-        String(task.unitTitle || '').trim(),
-        String(task.topicTitle || 'Study Topic').trim(),
-        priority,
-        String(task.reason || 'Exam preparation').trim(),
-        minutes,
-        now
-      );
-    });
-
-    const created = db.prepare('SELECT * FROM exam_schedules WHERE id = ?').get(scheduleId);
-    res.status(201).json({ schedule: hydrateSchedule(created) });
+    const created = await db.get('SELECT * FROM exam_schedules WHERE id = ?', [scheduleId]);
+    res.status(201).json({ schedule: await hydrateSchedule(created) });
   } catch (err) {
     next(err);
   }
 });
 
-router.patch('/tasks/:taskId', (req, res) => {
-  const existing = db
-    .prepare('SELECT * FROM revision_tasks WHERE id = ? AND user_id = ?')
-    .get(req.params.taskId, req.user.id);
+router.patch('/tasks/:taskId', async (req, res, next) => {
+  try {
+    const existing = await db.get(
+      'SELECT * FROM revision_tasks WHERE id = ? AND user_id = ?',
+      [req.params.taskId, req.user.id]
+    );
 
-  if (!existing) {
-    return res.status(404).json({ error: 'Revision task not found.' });
+    if (!existing) {
+      return res.status(404).json({ error: 'Revision task not found.' });
+    }
+
+    const nextCompleted =
+      typeof req.body?.completed === 'boolean'
+        ? req.body.completed
+          ? 1
+          : 0
+        : existing.completed
+        ? 0
+        : 1;
+
+    await db.run('UPDATE revision_tasks SET completed = ? WHERE id = ?', [
+      nextCompleted,
+      existing.id,
+    ]);
+
+    const schedule = await db.get('SELECT * FROM exam_schedules WHERE id = ?', [
+      existing.schedule_id,
+    ]);
+    res.json({ schedule: await hydrateSchedule(schedule) });
+  } catch (err) {
+    next(err);
   }
-
-  const nextCompleted =
-    typeof req.body?.completed === 'boolean'
-      ? req.body.completed
-        ? 1
-        : 0
-      : existing.completed
-      ? 0
-      : 1;
-
-  db.prepare('UPDATE revision_tasks SET completed = ? WHERE id = ?').run(
-    nextCompleted,
-    existing.id
-  );
-
-  const schedule = db
-    .prepare('SELECT * FROM exam_schedules WHERE id = ?')
-    .get(existing.schedule_id);
-  res.json({ schedule: hydrateSchedule(schedule) });
 });
 
-router.delete('/schedules/:id', (req, res) => {
-  const result = db
-    .prepare('DELETE FROM exam_schedules WHERE id = ? AND user_id = ?')
-    .run(req.params.id, req.user.id);
-  if (result.changes === 0) {
-    return res.status(404).json({ error: 'Exam schedule not found.' });
+router.delete('/schedules/:id', async (req, res, next) => {
+  try {
+    const result = await db.run(
+      'DELETE FROM exam_schedules WHERE id = ? AND user_id = ?',
+      [req.params.id, req.user.id]
+    );
+    if (result.changes === 0) {
+      return res.status(404).json({ error: 'Exam schedule not found.' });
+    }
+    res.json({ deleted: true });
+  } catch (err) {
+    next(err);
   }
-  res.json({ deleted: true });
 });
 
 export default router;

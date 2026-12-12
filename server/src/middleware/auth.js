@@ -10,26 +10,31 @@ export function signToken(user) {
   );
 }
 
-export function requireAuth(req, res, next) {
+export async function requireAuth(req, res, next) {
   const header = req.headers.authorization || '';
   if (!header.startsWith('Bearer ')) {
     return res.status(401).json({ error: 'Authentication required.' });
   }
   const token = header.slice(7).trim();
+  let payload;
   try {
-    const payload = jwt.verify(token, env.jwtSecret);
-    const user = db
-      .prepare(
-        'SELECT id, name, email, department, ai_provider, ai_model, created_at FROM users WHERE id = ?'
-      )
-      .get(payload.sub);
+    payload = jwt.verify(token, env.jwtSecret);
+  } catch {
+    return res.status(401).json({ error: 'Invalid or expired session. Please sign in again.' });
+  }
+
+  try {
+    const user = await db.get(
+      'SELECT id, name, email, department, ai_provider, ai_model, created_at FROM users WHERE id = ?',
+      [payload.sub]
+    );
 
     if (!user) {
       return res.status(401).json({ error: 'Account no longer exists.' });
     }
     req.user = user;
     next();
-  } catch {
-    return res.status(401).json({ error: 'Invalid or expired session. Please sign in again.' });
+  } catch (err) {
+    next(err);
   }
 }
