@@ -362,6 +362,23 @@ export async function initDatabase() {
     await ensureColumn('quiz_attempts', 'weak_topics_json', "TEXT DEFAULT '[]'");
     await ensureColumn('quiz_attempts', 'recommendations_json', "TEXT DEFAULT '[]'");
     await ensureColumn('revision_tasks', 'mission_code', "TEXT DEFAULT ''");
+
+    // Non-destructive performance indexes for user/foreign-key lookups
+    await db.execMany(`
+      CREATE INDEX IF NOT EXISTS idx_documents_user_created ON documents(user_id, created_at DESC);
+      CREATE INDEX IF NOT EXISTS idx_conversations_user_updated ON conversations(user_id, updated_at DESC);
+      CREATE INDEX IF NOT EXISTS idx_messages_conv_created ON messages(conversation_id, created_at ASC);
+      CREATE INDEX IF NOT EXISTS idx_summaries_user_doc ON summaries(user_id, document_id, created_at DESC);
+      CREATE INDEX IF NOT EXISTS idx_exam_answers_user_created ON exam_answers(user_id, created_at DESC);
+      CREATE INDEX IF NOT EXISTS idx_generated_questions_user_created ON generated_questions(user_id, created_at DESC);
+      CREATE INDEX IF NOT EXISTS idx_quizzes_user_created ON quizzes(user_id, created_at DESC);
+      CREATE INDEX IF NOT EXISTS idx_quiz_attempts_user_quiz ON quiz_attempts(user_id, quiz_id, created_at DESC);
+      CREATE INDEX IF NOT EXISTS idx_syllabi_user_updated ON syllabi(user_id, updated_at DESC);
+      CREATE INDEX IF NOT EXISTS idx_answer_evaluations_user_created ON answer_evaluations(user_id, created_at DESC);
+      CREATE INDEX IF NOT EXISTS idx_exam_schedules_user_date ON exam_schedules(user_id, exam_date ASC);
+      CREATE INDEX IF NOT EXISTS idx_revision_tasks_schedule_plan ON revision_tasks(schedule_id, plan_date ASC);
+      CREATE INDEX IF NOT EXISTS idx_revision_tasks_user_completed ON revision_tasks(user_id, completed, plan_date ASC);
+    `);
   })();
 
   try {

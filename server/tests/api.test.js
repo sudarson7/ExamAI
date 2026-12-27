@@ -11,7 +11,14 @@ process.env.EXAMAI_TEST_MODE = '1';
 const { default: app } = await import('../src/index.js');
 const { db, initDatabase } = await import('../src/db/database.js');
 const { extractTextFromFile } = await import('../src/services/extraction/index.js');
-const { env } = await import('../src/config/env.js');
+const { env, validateProductionEnv } = await import('../src/config/env.js');
+const { formatGeminiError } = await import('../src/services/ai/geminiProvider.js');
+const {
+  buildDocumentObjectKey,
+  extractR2Key,
+  isR2StoredPath,
+  toR2StoredPath,
+} = await import('../src/services/storage/storageService.js');
 
 let server;
 let baseUrl;
@@ -43,6 +50,7 @@ test('GET /api/health returns ok', async () => {
   const data = await res.json();
   assert.equal(data.status, 'ok');
   assert.ok(data.database);
+  assert.ok(data.storage);
 });
 
 test('Protected routes reject unauthenticated requests', async () => {
@@ -138,6 +146,17 @@ test('PPTX upload and real text extraction workflow', async () => {
   assert.equal(detailRes.status, 200);
   const detailData = await detailRes.json();
   assert.match(detailData.document.extracted_text, /Boyce-Codd Normal Form/);
+
+  // Verify authenticated original file retrieval
+  const fileRes = await fetch(`${baseUrl}/api/documents/${uploadedDocId}/file`, {
+    headers: { Authorization: `Bearer ${authToken}` },
+  });
+  assert.equal(fileRes.status, 200);
+  const downloadedBuf = Buffer.from(await fileRes.arrayBuffer());
+  assert.ok(downloadedBuf.length >= 100);
+
+  const unauthFileRes = await fetch(`${baseUrl}/api/documents/${uploadedDocId}/file`);
+  assert.equal(unauthFileRes.status, 401);
 });
 
 test('Corrupt PDF fails honestly instead of faking success', async () => {
@@ -578,7 +597,7 @@ test('ExamAI 2.0: document subject association, 13-mark schema, timed Arena weak
   await db.run('DELETE FROM documents WHERE id = ?', [docId]);
 });
 
-test('Repeated initDatabase() is idempotent and preserves all 14 tables', async () => {
+test('Repeated initDatabase() is idempotent and preserves all 14 tables and indexes', async () => {
   await initDatabase();
   await initDatabase();
   const tables = await db.all(
@@ -603,4 +622,86 @@ test('Repeated initDatabase() is idempotent and preserves all 14 tables', async 
   ]) {
     assert.ok(tableNames.has(expected), `Missing table: ${expected}`);
   }
+
+  const indexes = await db.all(
+    "SELECT name FROM sqlite_master WHERE type = 'index' AND name LIKE 'idx_%'"
+  );
+  const indexNames = new Set(indexes.map((i) => i.name));
+  for (const expectedIdx of [
+    'idx_documents_user_created',
+    'idx_conversations_user_updated',
+    'idx_messages_conv_created',
+    'idx_summaries_user_doc',
+    'idx_quiz_attempts_user_quiz',
+    'idx_revision_tasks_user_completed',
+  ]) {
+    assert.ok(indexNames.has(expectedIdx), `Missing index: ${expectedIdx}`);
+  }
+});
+
+test('Cloudflare R2 storage key formatting and fallback helpers work safely', () => {
+  const key = buildDocumentObjectKey('user-1', '123-notes.pdf');
+  assert.equal(key, 'documents/user-1/123-notes.pdf');
+  const stored = toR2StoredPath(key);
+  assert.equal(stored, 'r2://documents/user-1/123-notes.pdf');
+  assert.equal(isR2StoredPath(stored), true);
+  assert.equal(extractR2Key(stored), key);
+  assert.equal(isR2StoredPath('/tmp/local.pdf'), false);
+});
+
+test('validateProductionEnv enforces production safety without breaking local development', () => {
+  assert.doesNotThrow(() => validateProductionEnv({ isProduction: false }));
+  assert.throws(
+    () => validateProductionEnv({ isProduction: true, hasCustomJwtSecret: false }),
+    /JWT_SECRET/
+  );
+  assert.throws(
+    () =>
+      validateProductionEnv({
+        isProduction: true,
+        hasCustomJwtSecret: true,
+        tursoDatabaseUrl: 'libsql://example.turso.io',
+        tursoAuthToken: '',
+      }),
+    /TURSO_AUTH_TOKEN/
+  );
+  const valid = validateProductionEnv({
+    isProduction: true,
+    hasCustomJwtSecret: true,
+    tursoDatabaseUrl: '',
+    r2Endpoint: '',
+    r2AccessKeyId: '',
+    r2SecretAccessKey: '',
+    r2BucketName: '',
+  });
+  assert.equal(valid.warnings.length, 2);
+});
+
+test('formatGeminiError standardizes 401/403/429/503 without exposing API keys', () => {
+  const e429 = formatGeminiError({ status: 429, message: 'Quota exceeded for AIzaSyDummySecretKey123456789' });
+  assert.equal(e429.statusCode, 429);
+  assert.equal(e429.expose, true);
+  assert.match(e429.message, /quota|rate limit/i);
+  assert.doesNotMatch(e429.message, /AIzaSyDummySecretKey/);
+
+  const e401 = formatGeminiError(new Error('API_KEY_INVALID AIzaSyAnotherSecretKey987654'));
+  assert.equal(e401.statusCode, 401);
+  assert.equal(e401.expose, true);
+  assert.doesNotMatch(e401.message, /AIzaSyAnotherSecretKey/);
+
+  const e403 = formatGeminiError({ status: 403, message: 'PERMISSION_DENIED' });
+  assert.equal(e403.statusCode, 403);
+  assert.equal(e403.expose, true);
+
+  const e503 = formatGeminiError(new Error('503 Service UNAVAILABLE'));
+  assert.equal(e503.statusCode, 503);
+  assert.equal(e503.expose, true);
+});
+
+test('CORS allows configured CLIENT_URL header on API responses', async () => {
+  const res = await fetch(`${baseUrl}/api/health`, {
+    headers: { Origin: env.clientUrl },
+  });
+  assert.equal(res.status, 200);
+  assert.equal(res.headers.get('access-control-allow-origin'), env.clientUrl);
 });

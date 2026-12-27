@@ -9,6 +9,7 @@ import { env } from '../config/env.js';
 import { db } from '../db/database.js';
 import { requireAuth } from '../middleware/auth.js';
 import { generateAI } from '../services/ai/aiProvider.js';
+import { formatGeminiError, withGeminiRetry } from '../services/ai/geminiProvider.js';
 import { parseJsonResponse } from '../services/ai/jsonParser.js';
 
 const router = Router();
@@ -59,20 +60,27 @@ router.post('/transcribe', audioUpload, async (req, res, next) => {
     const model =
       env.aiModel && env.aiProvider === 'gemini' ? env.aiModel : 'gemini-3.5-flash-lite';
 
-    const response = await ai.models.generateContent({
-      model,
-      contents: [
-        {
-          role: 'user',
-          parts: [
-            { inlineData: { mimeType, data: buffer.toString('base64') } },
+    let response;
+    try {
+      response = await withGeminiRetry(() =>
+        ai.models.generateContent({
+          model,
+          contents: [
             {
-              text: `Transcribe the spoken audio accurately in ${langName}. Output ONLY the exact spoken words without quotes, labels, or extra commentary. If the audio is silent or unintelligible, return an empty string.`,
+              role: 'user',
+              parts: [
+                { inlineData: { mimeType, data: buffer.toString('base64') } },
+                {
+                  text: `Transcribe the spoken audio accurately in ${langName}. Output ONLY the exact spoken words without quotes, labels, or extra commentary. If the audio is silent or unintelligible, return an empty string.`,
+                },
+              ],
             },
           ],
-        },
-      ],
-    });
+        })
+      );
+    } catch (err) {
+      throw formatGeminiError(err);
+    }
 
     const transcript = (response.text || '').trim();
     if (!transcript) {

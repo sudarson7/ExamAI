@@ -3,8 +3,9 @@ import cors from 'cors';
 import helmet from 'helmet';
 import fs from 'node:fs';
 import path from 'node:path';
-import { env } from './config/env.js';
+import { env, validateProductionEnv } from './config/env.js';
 import { db, initDatabase } from './db/database.js';
+import { isR2Enabled } from './services/storage/storageService.js';
 import { errorHandler } from './middleware/errorHandler.js';
 
 import authRoutes from './routes/auth.routes.js';
@@ -22,13 +23,17 @@ import evaluatorRoutes from './routes/evaluator.routes.js';
 import plannerRoutes from './routes/planner.routes.js';
 import voiceRoutes from './routes/voice.routes.js';
 
-if (env.isProduction && process.env.EXAMAI_TEST_MODE !== '1' && !env.hasCustomJwtSecret) {
-  throw new Error('JWT_SECRET must be set to a strong secret in production.');
+if (env.isProduction && process.env.EXAMAI_TEST_MODE !== '1') {
+  const { warnings } = validateProductionEnv(env);
+  for (const w of warnings) {
+    console.warn(`[ExamAI Env Warning] ${w}`);
+  }
 }
 
 await initDatabase();
 
 const app = express();
+app.set('trust proxy', 1);
 
 app.use(
   helmet({
@@ -46,7 +51,9 @@ app.use(
       if (!env.isProduction && cleanOrigin.startsWith('http://localhost:')) {
         return callback(null, true);
       }
-      return callback(new Error(`CORS origin "${origin}" is not allowed.`));
+      const corsErr = new Error(`CORS origin "${origin}" is not allowed.`);
+      corsErr.statusCode = 403;
+      return callback(corsErr);
     },
     credentials: true,
   })
@@ -60,6 +67,7 @@ app.get('/api/health', async (req, res, next) => {
       status: 'ok',
       service: 'ExamAI API',
       database: db.mode,
+      storage: isR2Enabled() ? 'cloudflare-r2' : 'local-disk',
       timestamp: new Date().toISOString(),
     });
   } catch (err) {
@@ -94,9 +102,15 @@ if (fs.existsSync(env.paths.clientDistDir)) {
 app.use(errorHandler);
 
 if (process.env.EXAMAI_TEST_MODE !== '1') {
-  app.listen(env.port, () => {
-    console.log(`ExamAI server listening on http://localhost:${env.port} (${db.mode})`);
+  const httpServer = app.listen(env.port, '0.0.0.0', () => {
+    const storageMode = isR2Enabled() ? 'cloudflare-r2' : 'local-disk';
+    console.log(
+      `ExamAI server listening on http://0.0.0.0:${env.port} (db=${db.mode}, storage=${storageMode})`
+    );
   });
+  httpServer.requestTimeout = 120000;
+  httpServer.headersTimeout = 65000;
+  httpServer.keepAliveTimeout = 61000;
 }
 
 export default app;

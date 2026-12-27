@@ -1,11 +1,16 @@
 import { Router } from 'express';
 import crypto from 'node:crypto';
 import path from 'node:path';
-import fs from 'node:fs/promises';
 import { db } from '../db/database.js';
 import { requireAuth } from '../middleware/auth.js';
 import { uploadSingle } from '../middleware/upload.js';
 import { extractTextFromFile } from '../services/extraction/index.js';
+import {
+  deleteStoredDocumentFile,
+  persistUploadedDocument,
+  streamStoredDocument,
+  withStoredDocumentFile,
+} from '../services/storage/storageService.js';
 
 const router = Router();
 router.use(requireAuth);
@@ -35,6 +40,7 @@ router.post('/upload', uploadSingle, async (req, res, next) => {
     const ext = path.extname(req.file.originalname).slice(1).toLowerCase();
     const subjectName = String(req.body?.subjectName || '').trim();
     const createdAt = new Date().toISOString();
+    const mimeType = req.file.mimetype || 'application/octet-stream';
 
     await db.run(
       `INSERT INTO documents
@@ -47,7 +53,7 @@ router.post('/upload', uploadSingle, async (req, res, next) => {
         req.file.filename,
         req.file.path,
         ext,
-        req.file.mimetype || 'application/octet-stream',
+        mimeType,
         req.file.size,
         subjectName,
         createdAt,
@@ -73,6 +79,21 @@ router.post('/upload', uploadSingle, async (req, res, next) => {
         `UPDATE documents SET status = 'failed', error_message = ? WHERE id = ?`,
         [extractErr.message || 'Text extraction failed.', docId]
       );
+    }
+
+    // Persist uploaded file to Cloudflare R2 if configured (otherwise keeps local path)
+    try {
+      const { storedPath } = await persistUploadedDocument({
+        localFilePath: req.file.path,
+        userId: req.user.id,
+        storedName: req.file.filename,
+        contentType: mimeType,
+      });
+      if (storedPath !== req.file.path) {
+        await db.run('UPDATE documents SET file_path = ? WHERE id = ?', [storedPath, docId]);
+      }
+    } catch (storageErr) {
+      console.error('[ExamAI R2 Upload Error]', storageErr.message);
     }
 
     const document = await db.get(
@@ -106,6 +127,21 @@ router.patch('/:id', async (req, res, next) => {
       [req.params.id]
     );
     res.json({ document: doc });
+  } catch (err) {
+    next(err);
+  }
+});
+
+router.get('/:id/file', async (req, res, next) => {
+  try {
+    const doc = await db.get(
+      'SELECT * FROM documents WHERE id = ? AND user_id = ?',
+      [req.params.id, req.user.id]
+    );
+    if (!doc) {
+      return res.status(404).json({ error: 'Document not found.' });
+    }
+    await streamStoredDocument(doc, res);
   } catch (err) {
     next(err);
   }
@@ -146,17 +182,24 @@ router.post('/:id/reprocess', async (req, res, next) => {
       return res.status(404).json({ error: 'Document not found.' });
     }
 
+    let extractedResult;
     try {
-      await fs.access(doc.file_path);
-    } catch {
-      return res.status(404).json({
-        error:
-          'Original uploaded file is no longer in temporary server storage after a server restart; your extracted study text is still saved in the database. Re-upload the file if you want to re-extract it.',
-      });
+      extractedResult = await withStoredDocumentFile(doc, (localPath) =>
+        extractTextFromFile(localPath, doc.file_type)
+      );
+    } catch (accessOrExtractErr) {
+      if (accessOrExtractErr.statusCode === 404) {
+        return res.status(404).json({ error: accessOrExtractErr.message });
+      }
+      await db.run(
+        `UPDATE documents SET status = 'failed', error_message = ? WHERE id = ?`,
+        [accessOrExtractErr.message || 'Text extraction failed.', doc.id]
+      );
+      extractedResult = null;
     }
 
-    try {
-      const { text, method } = await extractTextFromFile(doc.file_path, doc.file_type);
+    if (extractedResult) {
+      const { text, method } = extractedResult;
       const wordCount = text.split(/\s+/).filter(Boolean).length;
       const now = new Date().toISOString();
 
@@ -170,11 +213,6 @@ router.post('/:id/reprocess', async (req, res, next) => {
       await db.run(
         `UPDATE documents SET status = 'processed', word_count = ?, error_message = '' WHERE id = ?`,
         [wordCount, doc.id]
-      );
-    } catch (extractErr) {
-      await db.run(
-        `UPDATE documents SET status = 'failed', error_message = ? WHERE id = ?`,
-        [extractErr.message || 'Text extraction failed.', doc.id]
       );
     }
 
@@ -202,10 +240,7 @@ router.delete('/:id', async (req, res, next) => {
     }
 
     await db.run('DELETE FROM documents WHERE id = ? AND user_id = ?', [doc.id, req.user.id]);
-
-    if (doc.file_path) {
-      await fs.unlink(doc.file_path).catch(() => {});
-    }
+    await deleteStoredDocumentFile(doc);
 
     res.json({ deleted: true });
   } catch (err) {

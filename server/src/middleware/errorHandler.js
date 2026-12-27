@@ -13,13 +13,14 @@ export function errorHandler(err, req, res, next) {
   }
 
   const status = err.statusCode || 500;
-  const message =
-    status >= 500 && process.env.NODE_ENV === 'production'
-      ? 'An internal server error occurred.'
-      : err.message || 'Unexpected server error';
+  const exposeMessage =
+    Boolean(err?.expose) || status < 500 || process.env.NODE_ENV !== 'production';
+  const message = exposeMessage
+    ? err.message || 'Unexpected server error'
+    : 'An internal server error occurred.';
 
   if (status >= 500) {
-    console.error('[ExamAI Error]', err);
+    console.error('[ExamAI Error]', err?.message || err);
   }
 
   res.status(status).json({ error: message });

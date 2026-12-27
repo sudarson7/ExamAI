@@ -122,6 +122,24 @@ export const api = {
     });
   },
 
+  async downloadFile(path, fallbackName = 'document') {
+    const res = await fetch(`${API_BASE}${path}`, {
+      headers: getHeaders(),
+    });
+    if (!res.ok) {
+      await handleResponse(res);
+    }
+    const blob = await res.blob();
+    const url = URL.createObjectURL(blob);
+    const link = document.createElement('a');
+    link.href = url;
+    link.download = fallbackName;
+    document.body.appendChild(link);
+    link.click();
+    link.remove();
+    URL.revokeObjectURL(url);
+  },
+
   async streamPost(path, body, { onToken, onMeta, onDone, onError, signal }) {
     const res = await fetch(`${API_BASE}${path}`, {
       method: 'POST',

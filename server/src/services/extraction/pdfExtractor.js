@@ -2,6 +2,7 @@ import fs from 'node:fs/promises';
 import { createRequire } from 'node:module';
 import { GoogleGenAI } from '@google/genai';
 import { env } from '../../config/env.js';
+import { formatGeminiError, withGeminiRetry } from '../ai/geminiProvider.js';
 
 const require = createRequire(import.meta.url);
 const pdfParse = require('pdf-parse/lib/pdf-parse.js');
@@ -73,31 +74,36 @@ async function extractPdfWithGemini(buffer, numPages) {
   const model =
     env.aiModel && env.aiProvider === 'gemini' ? env.aiModel : 'gemini-3.5-flash-lite';
 
-  const response = await withRetry(() =>
-    ai.models.generateContent({
-      model,
-      contents: [
-        {
-          role: 'user',
-          parts: [
-            {
-              inlineData: {
-                mimeType: 'application/pdf',
-                data: buffer.toString('base64'),
+  let response;
+  try {
+    response = await withGeminiRetry(() =>
+      ai.models.generateContent({
+        model,
+        contents: [
+          {
+            role: 'user',
+            parts: [
+              {
+                inlineData: {
+                  mimeType: 'application/pdf',
+                  data: buffer.toString('base64'),
+                },
               },
-            },
-            {
-              text: `Extract ALL study content verbatim from every page of this PDF (supporting English, Tamil, or bilingual content) in clean reading order.
+              {
+                text: `Extract ALL study content verbatim from every page of this PDF (supporting English, Tamil, or bilingual content) in clean reading order.
 Prefix each PDF page with "--- Page N ---" (starting at --- Page 1 ---).
 Include all headings, numbered sections, paragraphs, bullet lists, tables, code/shell commands, and text inside screenshots or diagrams.
 Omit ONLY repeating page headers/footers (such as book/chapter running headers, standalone page numbers, publisher footers like "TECHNICAL PUBLICATIONS® - an up-thrust for knowledge", and download watermarks like "lOMoARcPSD|...").
 Do not summarize or skip any section. Output clean Markdown.`,
-            },
-          ],
-        },
-      ],
-    })
-  );
+              },
+            ],
+          },
+        ],
+      })
+    );
+  } catch (err) {
+    throw formatGeminiError(err);
+  }
 
   const extracted = (response.text || '').trim();
   if (!extracted || extracted.length < 20) {

@@ -16,6 +16,7 @@ import {
   Copy,
   Check,
   Tag,
+  Download,
 } from 'lucide-react';
 import UploadDropzone from '../components/upload/UploadDropzone';
 import ConfirmModal from '../components/common/ConfirmModal';
@@ -56,6 +57,7 @@ export default function DocumentsPage({
   const [editingSubjectId, setEditingSubjectId] = useState(null);
   const [subjectDraft, setSubjectDraft] = useState('');
   const [copiedPreview, setCopiedPreview] = useState(false);
+  const [downloadingOriginal, setDownloadingOriginal] = useState(false);
   const { toast } = useToast();
 
   const subjects = [
@@ -442,6 +444,31 @@ export default function DocumentsPage({
                     </button>
                   </>
                 )}
+                <button
+                  type="button"
+                  disabled={downloadingOriginal}
+                  onClick={async () => {
+                    setDownloadingOriginal(true);
+                    try {
+                      await api.downloadFile(
+                        `/documents/${previewDoc.id}/file`,
+                        previewDoc.original_name || 'document'
+                      );
+                    } catch (err) {
+                      toast.error(err.message);
+                    } finally {
+                      setDownloadingOriginal(false);
+                    }
+                  }}
+                  className="inline-flex items-center gap-1 rounded-lg border border-[var(--border-primary)] px-2.5 py-1.5 text-xs font-medium hover:bg-[var(--bg-hover)] disabled:opacity-50 cursor-pointer"
+                >
+                  {downloadingOriginal ? (
+                    <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                  ) : (
+                    <Download className="w-3.5 h-3.5" />
+                  )}
+                  <span>Download Original</span>
+                </button>
                 <button
                   type="button"
                   onClick={() => setPreviewDoc(null)}

@@ -3,6 +3,7 @@ import path from 'node:path';
 import { createWorker } from 'tesseract.js';
 import { GoogleGenAI } from '@google/genai';
 import { env } from '../../config/env.js';
+import { formatGeminiError, withGeminiRetry } from '../ai/geminiProvider.js';
 
 function detectImageMime(buffer) {
   if (!buffer || buffer.length < 8) {
@@ -20,51 +21,39 @@ function detectImageMime(buffer) {
   throw new Error('Invalid or corrupted image file. Please upload a valid JPG or PNG image.');
 }
 
-async function withRetry(fn, retries = 2) {
-  let lastErr;
-  for (let i = 0; i <= retries; i++) {
-    try {
-      return await fn();
-    } catch (err) {
-      lastErr = err;
-      const msg = err?.message || '';
-      const transient =
-        msg.includes('503') || msg.includes('UNAVAILABLE') || msg.includes('429');
-      if (!transient || i === retries) break;
-      await new Promise((r) => setTimeout(r, 850 * (i + 1)));
-    }
-  }
-  throw lastErr;
-}
-
 async function extractWithGeminiVision(buffer, mimeType) {
   const ai = new GoogleGenAI({ apiKey: env.geminiApiKey });
   const model =
     env.aiModel && env.aiProvider === 'gemini' ? env.aiModel : 'gemini-3.5-flash-lite';
 
-  const response = await withRetry(() =>
-    ai.models.generateContent({
-      model,
-      contents: [
-        {
-          role: 'user',
-          parts: [
-            {
-              inlineData: {
-                mimeType,
-                data: buffer.toString('base64'),
+  let response;
+  try {
+    response = await withGeminiRetry(() =>
+      ai.models.generateContent({
+        model,
+        contents: [
+          {
+            role: 'user',
+            parts: [
+              {
+                inlineData: {
+                  mimeType,
+                  data: buffer.toString('base64'),
+                },
               },
-            },
-            {
-              text: `Carefully transcribe ALL handwritten or printed study content from this image (supporting English, Tamil, and mixed Tamil-English notes) in accurate top-to-bottom reading order.
+              {
+                text: `Carefully transcribe ALL handwritten or printed study content from this image (supporting English, Tamil, and mixed Tamil-English notes) in accurate top-to-bottom reading order.
 Preserve headings, numbered/bulleted lists, underlined keywords, mathematical formulas, symbols, and labeled diagram annotations cleanly in Markdown.
 Do not invent missing words or add outside commentary; if a word is faint, use surrounding academic context carefully without fabricating new sentences. Output only the transcribed study content.`,
-            },
-          ],
-        },
-      ],
-    })
-  );
+              },
+            ],
+          },
+        ],
+      })
+    );
+  } catch (err) {
+    throw formatGeminiError(err);
+  }
 
   const cleaned = (response.text || '').trim();
   if (!cleaned || cleaned.length < 5) {
@@ -123,10 +112,12 @@ export async function extractImageOcrText(filePath) {
   const mimeType = detectImageMime(buffer);
 
   // Prefer Gemini Vision OCR for handwritten notes & complex photos when key is configured
+  let visionErr = null;
   if (env.geminiApiKey) {
     try {
       return await extractWithGeminiVision(buffer, mimeType);
-    } catch {
+    } catch (err) {
+      visionErr = err;
       // Fall back to local Tesseract OCR if Vision request fails
     }
   }
@@ -134,8 +125,12 @@ export async function extractImageOcrText(filePath) {
   try {
     return await extractWithTesseract(filePath);
   } catch (err) {
+    if (visionErr?.statusCode && [401, 403, 429, 503].includes(visionErr.statusCode)) {
+      throw visionErr;
+    }
     throw new Error(
       err?.message ||
+        visionErr?.message ||
         'OCR text extraction failed. Ensure the image is clear and readable.'
     );
   }
